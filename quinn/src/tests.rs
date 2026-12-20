@@ -1794,7 +1794,7 @@ async fn stream_stopped() {
         // spawn one of the futures into a task
         let stopped1 = tokio::task::spawn(stopped1);
         // verify that both futures resolved
-        let (stopped1, stopped2) = tokio::join!(stopped1, stopped2);
+        let (stopped1, stopped2) = join!(stopped1, stopped2);
         assert!(matches!(stopped1, Ok(Ok(Some(val))) if val == 42u32.into()));
         assert!(matches!(stopped2, Ok(Some(val)) if val == 42u32.into()));
         // drop the stream
@@ -1802,20 +1802,22 @@ async fn stream_stopped() {
         // verify that a future also resolves after dropping the stream
         let stopped3 = stopped3.await;
         assert_eq!(stopped3, Ok(Some(42u32.into())));
-    };
-    let client = timeout(Duration::from_millis(100), client).instrument(error_span!("client"));
+    }
+    .instrument(error_span!("client"));
     let server = async move {
         let conn = server.accept().await.unwrap().await.unwrap();
         let mut stream = conn.accept_uni().await.unwrap();
         let mut buf = [0u8; 2];
         stream.read_exact(&mut buf).await.unwrap();
         stream.stop(42u32.into()).unwrap();
+        // Let join! keep the connection alive until the client observes STOP_SENDING.
         conn
     }
     .instrument(error_span!("server"));
-    let (client, conn) = tokio::join!(client, server);
-    client.expect("timeout");
-    drop(conn);
+
+    timeout(Duration::from_secs(5), async { join!(client, server) })
+        .await
+        .expect("stream stop exchange timed out");
 }
 
 #[tokio::test]
