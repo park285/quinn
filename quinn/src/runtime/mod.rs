@@ -1,14 +1,13 @@
-#[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
-use std::sync::Arc;
 use std::{
-    fmt::{self, Debug},
+    fmt::Debug,
     future::Future,
     io::{self, IoSliceMut},
     net::SocketAddr,
     pin::Pin,
-    task::{self, Context, Poll},
-    time::Duration,
+    task::{Context, Poll},
 };
+#[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+use std::{sync::Arc, time::Duration};
 
 use udp::{RecvMeta, Transmit};
 
@@ -108,101 +107,11 @@ pub trait UdpSender: Send + Sync + Debug + 'static {
     }
 }
 
-pin_project_lite::pin_project! {
-    /// A helper for constructing [`UdpSender`]s from an underlying `Socket` type.
-    ///
-    /// This struct implements [`UdpSender`] if `MakeWritableFn` produces a `WritableFut`.
-    ///
-    /// Also serves as a trick, since `WritableFut` doesn't need to be a named future,
-    /// it can be an anonymous async block, as long as `MakeWritableFn` produces that
-    /// anonymous async block type.
-    ///
-    /// The `UdpSenderHelper` generic type parameters don't need to named, as it will be
-    /// used in its dyn-compatible form as a `Pin<Box<dyn UdpSender>>`.
-    struct UdpSenderHelper<Socket, MakeWritableFutFn, WritableFut> {
-        socket: Socket,
-        last_send_error: Option<Instant>,
-        make_writable_fut_fn: MakeWritableFutFn,
-        #[pin]
-        writable_fut: WritableFut,
-    }
-}
-
-impl<Socket, MakeWritableFutFn, WritableFut> Debug
-    for UdpSenderHelper<Socket, MakeWritableFutFn, WritableFut>
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("UdpSender")
-    }
-}
-
-impl<Socket, MakeWritableFutFn, WritableFut> UdpSenderHelper<Socket, MakeWritableFutFn, WritableFut>
-where
-    MakeWritableFutFn: Fn(&Socket) -> WritableFut,
-{
-    /// Create helper that implements [`UdpSender`] from a socket.
-    ///
-    /// Additionally you need to provide what is essentially an async function
-    /// that resolves once the socket is write-ready.
-    ///
-    /// See also the bounds on this struct's [`UdpSender`] implementation.
-    #[cfg(feature = "runtime-tokio")]
-    fn new(inner: Socket, make_fut: MakeWritableFutFn) -> Self {
-        Self {
-            last_send_error: None,
-            writable_fut: (make_fut)(&inner),
-            make_writable_fut_fn: make_fut,
-            socket: inner,
-        }
-    }
-}
-
-impl<Socket, MakeWritableFutFn, WritableFut> UdpSender
-    for UdpSenderHelper<Socket, MakeWritableFutFn, WritableFut>
-where
-    Socket: UdpSenderHelperSocket,
-    MakeWritableFutFn: Fn(&Socket) -> WritableFut + Send + Sync + 'static,
-    WritableFut: Future<Output = io::Result<()>> + Send + Sync + 'static,
-{
-    fn poll_send(
-        self: Pin<&mut Self>,
-        transmit: &Transmit<'_>,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        let mut this = self.project();
-        loop {
-            let result = task::ready!(this.writable_fut.as_mut().poll(cx));
-
-            // Reset the stored Future so that the next iteration can poll it again.
-            this.writable_fut
-                .set((this.make_writable_fut_fn)(this.socket));
-
-            // If .writable() fails, propagate the error
-            result?;
-
-            match this.socket.try_send(transmit) {
-                // We thought the socket was writable, but it wasn't, then retry so that either another
-                // `writable().await` call determines that the socket is indeed not writable and
-                // registers us for a wakeup, or the send succeeds if this really was just a
-                // transient failure.
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(e) => {
-                    log_sendmsg_error(this.last_send_error, &e, transmit);
-                    return Poll::Ready(Ok(()));
-                }
-                Ok(()) => return Poll::Ready(Ok(())),
-            }
-        }
-    }
-
-    fn max_transmit_segments(&self) -> usize {
-        self.socket.max_transmit_segments()
-    }
-}
-
 /// Limits I/O error logging to one message per minute.
+#[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
 const IO_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
+#[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
 fn log_sendmsg_error(
     last_send_error: &mut Option<Instant>,
     error: &io::Error,
@@ -231,21 +140,6 @@ fn log_sendmsg_error(
         transmit.contents.len(),
         transmit.segment_size
     );
-}
-
-/// Parts of the [`UdpSender`] trait that aren't asynchronous or require storing wakers.
-///
-/// This trait is used by [`UdpSenderHelper`] to help construct [`UdpSender`]s.
-trait UdpSenderHelperSocket: Send + Sync + 'static {
-    /// Try to send a transmit, if the socket happens to be write-ready.
-    ///
-    /// If not write-ready, this is allowed to return [`std::io::ErrorKind::WouldBlock`].
-    ///
-    /// The [`UdpSenderHelper`] will use this to implement [`UdpSender::poll_send`].
-    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()>;
-
-    /// See [`UdpSender::max_transmit_segments`].
-    fn max_transmit_segments(&self) -> usize;
 }
 
 /// Automatically select an appropriate runtime from those enabled at compile time
@@ -281,45 +175,3 @@ pub use tokio::TokioRuntime;
 mod smol;
 #[cfg(feature = "runtime-smol")]
 pub use smol::*;
-
-#[cfg(all(test, feature = "runtime-tokio"))]
-mod tests {
-    use std::{future, task::Waker};
-
-    use super::*;
-
-    #[test]
-    fn non_would_block_send_errors_are_logged_and_ignored() {
-        let mut sender = Box::pin(UdpSenderHelper::new(TestSocket, writable));
-        let transmit = Transmit {
-            destination: SocketAddr::from(([127, 0, 0, 1], 4433)),
-            ecn: None,
-            contents: &[],
-            segment_size: None,
-            src_ip: None,
-        };
-        let mut cx = Context::from_waker(Waker::noop());
-
-        let result = sender.as_mut().poll_send(&transmit, &mut cx);
-
-        assert!(matches!(result, Poll::Ready(Ok(()))));
-        assert!(sender.last_send_error.is_some());
-    }
-
-    #[derive(Debug)]
-    struct TestSocket;
-
-    impl UdpSenderHelperSocket for TestSocket {
-        fn try_send(&self, _transmit: &Transmit<'_>) -> io::Result<()> {
-            Err(io::ErrorKind::PermissionDenied.into())
-        }
-
-        fn max_transmit_segments(&self) -> usize {
-            1
-        }
-    }
-
-    fn writable(_: &TestSocket) -> future::Ready<io::Result<()>> {
-        future::ready(Ok(()))
-    }
-}
