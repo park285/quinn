@@ -185,12 +185,17 @@ impl<MakeWritable, Writable> fmt::Debug for TokioSender<MakeWritable, Writable> 
 #[cfg(test)]
 mod tests {
     use std::{
+        cell::Cell,
         future,
         io::ErrorKind,
         net::{Ipv4Addr, UdpSocket},
         pin::pin,
-        task::Waker,
+        task::{Wake, Waker},
+        time::Duration,
     };
+
+    use tokio::sync::{Notify, mpsc};
+    use tokio::time::timeout;
 
     use super::*;
 
@@ -209,6 +214,124 @@ mod tests {
         };
         let first = send();
         assert_eq!(send(), first);
+    }
+
+    #[tokio::test]
+    async fn would_block_rechecks_readiness_and_propagates_errors() {
+        let (socket, tx) = setup();
+        let readiness = Cell::new(Ok(()));
+        let mut sender = pin!(TokioSender::new(socket, |_| {
+            future::ready(readiness.replace(Err(ErrorKind::BrokenPipe.into())))
+        }));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut attempts = 0;
+
+        for _ in 0..2 {
+            let result = sender.as_mut().poll_send_with(&tx, &mut cx, |_, _| {
+                attempts += 1;
+                assert_eq!(attempts, 1, "retried without rechecking readiness");
+                Err(ErrorKind::WouldBlock.into())
+            });
+            assert!(matches!(result, Poll::Ready(Err(e)) if e.kind() == ErrorKind::BrokenPipe));
+        }
+        assert_eq!(attempts, 1);
+        assert!(sender.last_send_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn would_block_rearms_sender_for_retries_and_new_packets() {
+        let (socket, tx) = setup();
+        let writable = Notify::new();
+        let mut sender = pin!(TokioSender::new(socket, |_| next_writable(&writable)));
+        let mut send = |waker: &Waker, contents: &[u8], outcome: io::Result<()>| {
+            let mut cx = Context::from_waker(waker);
+            let packet = udp::Transmit { contents, ..tx };
+            let mut outcome = Some(outcome);
+            let result = sender.as_mut().poll_send_with(&packet, &mut cx, |_, sent| {
+                assert_eq!(sent.contents, contents);
+                outcome.take().expect("duplicate send")
+            });
+            assert!(outcome.is_none(), "send was not attempted");
+            result.map(Result::unwrap)
+        };
+
+        let (waker, mut woke) = on_wake();
+        writable.notify_waiters();
+        assert!(send(&waker, b"retry", Err(ErrorKind::WouldBlock.into())).is_pending());
+        assert_eq!(woke.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+        writable.notify_waiters();
+        woke.try_recv().expect("sender lost its wakeup");
+        assert!(send(&waker, b"retry", Ok(())).is_ready());
+
+        let noop = Waker::noop();
+        writable.notify_waiters();
+        assert!(send(noop, b"first", Err(ErrorKind::WouldBlock.into())).is_pending());
+        for contents in [b"next", b"last"] {
+            writable.notify_waiters();
+            assert!(send(noop, contents, Ok(())).is_ready());
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tokio_socket_keeps_separate_wakers() {
+        let (socket, tx) = setup();
+        let poll_sender = |waker: &Waker| {
+            let mut sender = socket.create_sender();
+            let mut cx = Context::from_waker(waker);
+            let result = sender.as_mut().poll_send(&tx, &mut cx).map(Result::unwrap);
+            assert!(
+                result.is_pending(),
+                "expected Pending before yielding to the I/O driver"
+            );
+            sender
+        };
+        let mut connections = [(); 2].map(|_| {
+            let (waker, woke) = on_wake();
+            (poll_sender(&waker), woke)
+        });
+        let _endpoint = poll_sender(Waker::noop());
+
+        timeout(Duration::from_secs(5), async {
+            // Check all wakeups before a retry can register a different waker.
+            for (_, woke) in &mut connections {
+                woke.recv().await.expect("connection lost its wakeup");
+            }
+            for (sender, _) in &mut connections {
+                future::poll_fn(|cx| sender.as_mut().poll_send(&tx, cx))
+                    .await
+                    .unwrap();
+            }
+            let mut buf = [0; 16];
+            for _ in 0..connections.len() {
+                let (len, _) = socket.io.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..len], tx.contents);
+            }
+        })
+        .await
+        .expect("missing wakeup or loopback datagram");
+    }
+
+    fn next_writable(event: &Notify) -> impl Future<Output = io::Result<()>> {
+        // Subscribe now so the first broadcast excludes replacement waiters.
+        let ready = event.notified();
+        async move {
+            ready.await;
+            Ok(())
+        }
+    }
+
+    fn on_wake() -> (Waker, mpsc::Receiver<()>) {
+        struct Signal(mpsc::Sender<()>);
+
+        impl Wake for Signal {
+            fn wake(self: Arc<Self>) {
+                let _ = self.0.try_send(());
+            }
+        }
+
+        let (send, recv) = mpsc::channel(1);
+        (Waker::from(Arc::new(Signal(send))), recv)
     }
 
     fn setup() -> (Arc<UdpSocketInner>, udp::Transmit<'static>) {
